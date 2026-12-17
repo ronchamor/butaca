@@ -9,7 +9,7 @@ window.CONFIG = {
   // 2) (Opcional, pero recomendado) Clave de TMDB para portadas,
   //    descripciones y nombres de episodios (ver README, paso 3).
   //    Sirve la "API Key" corta o el "API Read Access Token" largo.
-  TMDB_API_KEY: "",
+  TMDB_API_KEY: "eyJhbGciOiJIUzI1NiJ9.eyJhdWQiOiIwMDUwZTY4ODI4ZTY3NjBkNmMyZWI5YmJmYjUxZjFlZiIsIm5iZiI6MTc5NzQ3MjYzMy4wLCJzdWIiOiI2YjIzNDE3OGU1MmY5MWRlMGIxZmNlOTIiLCJzY29wZXMiOlsiYXBpX3JlYWQiXSwidmVyc2lvbiI6MX0.4RvFpLftWxpNx3FwIwrV42wD0-5urVu_5iC4UO056E8",
 
   // Idioma de las descripciones de TMDB
   LANGUAGE: "es-MX",
