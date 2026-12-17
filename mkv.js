@@ -557,7 +557,9 @@
       this.gen = 0; this.ctrl = null; this.destroyed = false;
       this.head = null;
       this.onSeeking = () => this.handleSeek();
-      this.onTime = () => this.wake();
+      this.onTime = () => { this.wake(); this.checkHold(); };
+      this.onWaitingEv = () => this.onWaiting();
+      this.stats = { bytes: 0, t0: Date.now(), holds: [] };
     }
 
     async get(s, e) {
@@ -701,6 +703,7 @@
 
       this.video.addEventListener('seeking', this.onSeeking);
       this.video.addEventListener('timeupdate', this.onTime);
+      this.video.addEventListener('waiting', this.onWaitingEv);
       // Dejamos que el reproductor fije el minuto de "continuar" antes de empezar a cargar
       await new Promise((r) => setTimeout(r, 0));
       this.started = true;
@@ -776,6 +779,7 @@
     handleSeek() {
       if (!this.started || this.destroyed) return;
       const t = this.video.currentTime;
+      this.ended = false;
       if (this.isBuffered(t)) return this.wake();
       this.start(t);
     }
@@ -815,23 +819,59 @@
       } catch (e) { if (e.name !== 'AbortError') this.fail(e); }
     }
 
+    // Descarga continua: pide ventanas grandes (24 MB) y las va leyendo a medida que llegan,
+    // así no hay pausas entre pedazo y pedazo. Si ya hay suficiente guardado, deja de leer.
     async pump(gen, pos) {
+      const WINDOW = (MOBILE ? 12 : 24) * 1024 * 1024;
+      let parts = [], partsLen = 0;
       let buf = new Uint8Array(0);
       let base = pos;        // posición en el archivo de buf[0]
-      let fetchPos = pos;
-      let eof = false;
+      let fetchPos = pos;    // próximo byte a recibir
+      let reader = null, readerEnd = 0;
       let sinceTrim = 0;
+      const closeReader = () => { try { reader?.cancel(); } catch { /* nada */ } reader = null; };
+      const readChunk = async () => {
+        for (let attempt = 0; attempt < 4; attempt++) {
+          try {
+            if (!reader) {
+              readerEnd = Math.min(this.segEnd, fetchPos + WINDOW) - 1;
+              const r = await fetch(this.url, { headers: { Range: `bytes=${fetchPos}-${readerEnd}` }, signal: this.ctrl.signal });
+              if (!r.ok) throw new Error(`Drive respondió ${r.status}`);
+              reader = r.body.getReader();
+            }
+            const { value, done } = await reader.read();
+            if (done) { reader = null; return fetchPos >= this.segEnd ? null : new Uint8Array(0); }
+            fetchPos += value.length;
+            this.stats.bytes += value.length;
+            return value;
+          } catch (e) {
+            if (e.name === 'AbortError' || gen !== this.gen) throw e;
+            closeReader();
+            await new Promise((r) => setTimeout(r, 800 * (attempt + 1)));
+          }
+        }
+        throw new Error('Se perdió la conexión con Google Drive');
+      };
+      const flushParts = () => {
+        if (!partsLen) return;
+        const nb = new Uint8Array(buf.length + partsLen);
+        nb.set(buf);
+        let o = buf.length;
+        for (const p of parts) { nb.set(p, o); o += p.length; }
+        buf = nb; parts = []; partsLen = 0;
+      };
       try {
         while (gen === this.gen && !this.destroyed) {
+          flushParts();
           // 1) procesar clusters completos que ya tenemos
-          let off = 0, progressed = false;
+          let off = 0, progressed = false, need = 0;
           while (gen === this.gen) {
             const h = header(buf, off);
             if (!h) break;
             if (h.size < 0) { // tamaño desconocido: buscamos el siguiente cluster
               let n = -1;
               for (let i = h.data; i < buf.length - 4; i++) if (buf[i] === 0x1f && buf[i + 1] === 0x43 && buf[i + 2] === 0xb6 && buf[i + 3] === 0x75) { n = i; break; }
-              if (n < 0 && !eof) break;
+              if (n < 0 && fetchPos < this.segEnd) break;
               const end = n < 0 ? buf.length : n;
               if (h.id === ID.Cluster) await this.handleCluster(parseCluster(buf, h.data, end));
               off = end; progressed = true;
@@ -840,46 +880,86 @@
             const end = h.data + h.size;
             if (h.id !== ID.Cluster) {
               if (end > buf.length) { // elemento grande (índice, etiquetas): lo saltamos sin descargarlo
+                closeReader();
                 fetchPos = Math.max(fetchPos, base + end);
                 base = base + end; buf = new Uint8Array(0); off = 0;
                 break;
               }
               off = end; continue;
             }
-            if (end > buf.length) break;
+            if (end > buf.length) { need = end - buf.length; break; }
             await this.handleCluster(parseCluster(buf, h.data, end));
             off = end; progressed = true;
-            if (this.bufferedAhead() > AHEAD) break;
           }
           if (gen !== this.gen) return;
           if (off) { buf = buf.slice(off); base += off; }
           if (progressed && ++sinceTrim > 5) { sinceTrim = 0; await this.trim(false); }
+          this.checkHold();
 
           // 2) fin del archivo
-          if (fetchPos >= this.segEnd && buf.length < 8) {
+          if (fetchPos >= this.segEnd && !reader && buf.length < 8) {
             const rest = this.remux.flush();
             if (rest.video) await this.append(this.sbV, rest.video);
             if (rest.audio && this.sbA) await this.append(this.sbA, rest.audio);
             this.ended = true;
+            this.checkHold();
             try { if (this.ms.readyState === 'open' && !this.sbV.updating && !this.sbA?.updating) this.ms.endOfStream(); } catch { /* nada */ }
             return;
           }
-          // 3) ¿hace falta más?
+          // 3) ¿hay suficiente guardado? entonces no leemos más por ahora
           const ahead = this.bufferedAhead();
-          if (ahead > AHEAD || (this.ms.streaming === false && ahead > 8)) { await this.wait(1500); continue; }
-          if (fetchPos >= this.segEnd) { eof = true; continue; }
-          const data = await this.get(fetchPos, Math.min(fetchPos + CHUNK, this.segEnd) - 1);
-          if (gen !== this.gen) return;
-          fetchPos += data.length;
-          if (fetchPos >= this.segEnd) eof = true;
-          const nb = new Uint8Array(buf.length + data.length);
-          nb.set(buf); nb.set(data, buf.length);
-          buf = nb;
+          if (ahead > AHEAD || (this.ms.streaming === false && ahead > 8)) { await this.wait(1000); continue; }
+          // 4) leer hasta completar el cluster que falta (o ~1 MB)
+          const target = Math.max(need, 1024 * 1024);
+          while (partsLen < target && gen === this.gen) {
+            const chunk = await readChunk();
+            if (chunk === null) break;
+            if (chunk.length) { parts.push(chunk); partsLen += chunk.length; }
+            else if (fetchPos >= this.segEnd) break;
+          }
         }
       } catch (e) {
+        closeReader();
         if (e.name === 'AbortError' || gen !== this.gen) return;
         this.fail(e);
       }
+    }
+
+    // ---- Evitar el "reproduce–para–reproduce": si se queda sin video, esperamos a tener
+    // unos segundos guardados antes de seguir.
+    onWaiting() {
+      if (!this.started || this.destroyed || this.ended || this.video.paused) return;
+      if (this.bufferedAhead() > 1) return;
+      this.holding = true;
+      this.holdStart = Date.now();
+      this.stats.holds.push(Date.now());
+      this.video.pause();
+      this.opts.onBuffering?.(true);
+      this.checkSpeed();
+    }
+    checkHold() {
+      if (!this.holding) return;
+      const goal = Math.min(MOBILE ? 6 : 10, 4 + (Date.now() - this.holdStart) / 1000);
+      if (this.ended || this.bufferedAhead() >= goal) {
+        this.holding = false;
+        this.opts.onBuffering?.(false);
+        this.video.play().catch(() => {});
+      }
+    }
+    cancelHold() {
+      if (!this.holding) return;
+      this.holding = false;
+      this.opts.onBuffering?.(false);
+    }
+    // Si se traba seguido, comparamos la velocidad de descarga con lo que pide el video
+    checkSpeed() {
+      const recent = this.stats.holds.filter((t) => Date.now() - t < 120000);
+      if (recent.length < 3 || this.speedWarned) return;
+      const secs = (Date.now() - this.stats.t0) / 1000;
+      const speed = (this.stats.bytes * 8) / secs / 1e6;
+      const need = this.durationSec ? (this.size * 8) / this.durationSec / 1e6 : 0;
+      this.speedWarned = true;
+      this.opts.onSlow?.({ speed, need });
     }
 
     async handleCluster(cl) {
@@ -911,6 +991,7 @@
       try { this.ctrl?.abort(); } catch { /* nada */ }
       this.video.removeEventListener('seeking', this.onSeeking);
       this.video.removeEventListener('timeupdate', this.onTime);
+      this.video.removeEventListener('waiting', this.onWaitingEv);
       this.wake();
       if (this.objUrl) URL.revokeObjectURL(this.objUrl);
     }

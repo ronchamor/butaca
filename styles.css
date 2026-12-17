@@ -319,6 +319,7 @@ kbd { background: #ffffff14; border: 1px solid #ffffff22; border-bottom-width: 2
 
 .p-loading { position: absolute; inset: 0; display: none; place-items: center; pointer-events: none; z-index: 2; }
 .player.loading .p-loading { display: grid; }
+.player.buffering .p-loading::after { content: 'Cargando…'; position: absolute; margin-top: 70px; color: #cfd4dc; font-size: 14px; }
 .p-flash {
   position: absolute; top: 50%; left: 50%; width: 84px; height: 84px; margin: -42px 0 0 -42px; border-radius: 50%;
   display: grid; place-items: center; background: #0009; font-size: 40px; opacity: 0; pointer-events: none; z-index: 2;

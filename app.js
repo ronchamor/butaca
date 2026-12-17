@@ -1420,6 +1420,11 @@ async function startSource(audioNum) {
   const url = `stream/${encodeURIComponent(f.id)}?size=${f.size || 0}&mime=application%2Foctet-stream`;
   const mk = new Mkv.MkvSource(v, url, f.size, {
     onError: (e) => { if (P === pid) showPlayerError('Hubo un problema al leer el archivo: ' + e.message); },
+    onBuffering: (on) => { if (P === pid) { P.el.classList.toggle('loading', on); P.el.classList.toggle('buffering', on); } },
+    onSlow: ({ speed, need }) => {
+      if (P !== pid || !need) return;
+      if (speed < need * 1.3) toast(`Tu conexión con Drive va a ${speed.toFixed(1)} Mbps y este video necesita unos ${need.toFixed(1)} Mbps. Por eso se detiene a cargar: es un archivo 4K muy pesado.`, 12000);
+    },
   });
   P.mkv = mk;
   try {
@@ -1517,10 +1522,10 @@ function wirePlayer() {
   v.addEventListener('progress', updateSeekUI);
   v.addEventListener('waiting', () => el.classList.add('loading'));
   v.addEventListener('loadstart', () => el.classList.add('loading'));
-  v.addEventListener('playing', () => { el.classList.remove('loading'); checkAudio(); });
-  v.addEventListener('canplay', () => el.classList.remove('loading'));
+  v.addEventListener('playing', () => { if (!P.mkv?.holding) el.classList.remove('loading', 'buffering'); checkAudio(); });
+  v.addEventListener('canplay', () => { if (!P.mkv?.holding) el.classList.remove('loading'); });
   v.addEventListener('play', () => { setPlayIcon(); showControls(); });
-  v.addEventListener('pause', () => { setPlayIcon(); showControls(); saveProgress(true); });
+  v.addEventListener('pause', () => { if (P.mkv?.holding) return; setPlayIcon(); showControls(); saveProgress(true); });
   v.addEventListener('ended', onEnded);
   v.addEventListener('ratechange', () => { const b = $('[data-act="menu-speed"]', el); if (b) b.textContent = `${v.playbackRate}×`; });
   v.addEventListener('volumechange', () => {
@@ -1605,6 +1610,7 @@ function flash(html) {
 
 function togglePlay() {
   const v = P.v;
+  if (P.mkv?.holding) { P.mkv.cancelHold(); setPlayIcon(); flash(ICON.pause); return; }
   if (v.paused) { v.play().catch(() => {}); flash(ICON.play); } else { v.pause(); flash(ICON.pause); }
 }
 function seekBy(s) {
